@@ -6,8 +6,11 @@ package services
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -206,5 +209,207 @@ func TestAtomicReplaceFile(t *testing.T) {
 		// only the read-only bit, so the private-permission guarantee is
 		// checked where the bits exist.
 		assert.Equal(t, os.FileMode(0600), info.Mode().Perm(), "restored files keep private permissions")
+	}
+}
+
+func TestStageBackupRestoreRejectsMalformedArchives(t *testing.T) {
+	root := t.TempDir()
+	databasePath := filepath.Join(root, "live.db")
+	storagePath := filepath.Join(root, "storage")
+	assert.NoError(t, os.Mkdir(storagePath, 0700))
+	assert.NoError(t, os.WriteFile(databasePath, []byte("live ledger"), 0600))
+	dbPath := filepath.Join(root, "snapshot.db")
+	db, err := sql.Open("sqlite3", dbPath)
+	if !assert.NoError(t, err) {
+		return
+	}
+	_, err = db.Exec("CREATE TABLE ledger (id INTEGER PRIMARY KEY)")
+	assert.NoError(t, err)
+	assert.NoError(t, db.Close())
+	valid, err := os.ReadFile(dbPath)
+	assert.NoError(t, err)
+	type member struct {
+		name string
+		data []byte
+	}
+	for _, tc := range []struct {
+		name    string
+		members []member
+	}{
+		{"header-only", []member{{"database/live.db", append(append([]byte{}, sqliteFileHeader...), []byte("junk")...)}}},
+		{"wrong-schema", []member{{"database/live.db", valid}}},
+		{"duplicate", []member{{"database/live.db", valid}, {"database/live.db", valid}}},
+		{"traversal", []member{{"database/live.db", valid}, {"storage/../outside", []byte("bad")}}},
+		{"unexpected", []member{{"database/live.db", valid}, {"other", []byte("bad")}}},
+		{"file-directory-collision", []member{{"database/live.db", valid}, {"storage/file/child", []byte("one")}, {"storage/file", []byte("two")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var archive bytes.Buffer
+			writer := zip.NewWriter(&archive)
+			for _, m := range tc.members {
+				entry, err := writer.Create(m.name)
+				if !assert.NoError(t, err) {
+					return
+				}
+				_, err = entry.Write(m.data)
+				assert.NoError(t, err)
+			}
+			assert.NoError(t, writer.Close())
+			reader, err := zip.NewReader(bytes.NewReader(archive.Bytes()), int64(archive.Len()))
+			if !assert.NoError(t, err) {
+				return
+			}
+			required := []string{"ledger"}
+			if tc.name == "wrong-schema" {
+				required = []string{"required_table"}
+			}
+			_, err = stageBackupRestore(reader, t.TempDir(), databasePath, storagePath, required)
+			assert.Error(t, err)
+			content, err := os.ReadFile(databasePath)
+			assert.NoError(t, err)
+			assert.Equal(t, "live ledger", string(content))
+		})
+	}
+}
+
+func TestBackupRejectsStorageSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "private.txt")
+	assert.NoError(t, os.WriteFile(outside, []byte("private"), 0600))
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
+	assert.Error(t, addDirectoryToZip(writer, root, "storage"))
+	assert.NoError(t, writer.Close())
+	assert.Error(t, checkRestoreStoragePath(root, filepath.Join(root, "link")))
+}
+
+func TestPublishBackupFileNeverOverwrites(t *testing.T) {
+	root := t.TempDir()
+	stage := filepath.Join(root, ".backup-stage-test")
+	assert.NoError(t, os.WriteFile(stage, []byte("complete"), 0600))
+	manual, first, err := publishBackupFile(root, stage, false)
+	assert.NoError(t, err)
+	assert.False(t, IsAutomaticBackupName(manual))
+	second, _, err := publishBackupFile(root, stage, false)
+	assert.NoError(t, err)
+	assert.NotEqual(t, manual, second)
+	auto, _, err := publishBackupFile(root, stage, true)
+	assert.NoError(t, err)
+	assert.True(t, IsAutomaticBackupName(auto))
+	assert.False(t, IsAutomaticBackupName("backup_20240101_000000.zip"))
+	assert.False(t, IsAutomaticBackupName("auto_backup_invalid.zip"))
+	data, err := os.ReadFile(first)
+	assert.NoError(t, err)
+	assert.Equal(t, "complete", string(data))
+}
+
+func TestApplyStagedRestoreRollsBackEarlierFiles(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first")
+	created := filepath.Join(dir, "new")
+	database := filepath.Join(dir, "database")
+	assert.NoError(t, os.WriteFile(first, []byte("first-original"), 0600))
+	assert.NoError(t, os.WriteFile(database, []byte("database-original"), 0600))
+	var entries []stagedRestoreFile
+	for i, destination := range []string{first, created, database} {
+		staged := filepath.Join(dir, fmt.Sprintf("stage-%d", i))
+		assert.NoError(t, os.WriteFile(staged, []byte("replacement"), 0600))
+		entries = append(entries, stagedRestoreFile{staged: staged, destination: destination})
+	}
+	err := applyStagedRestore(entries, dir, func(src io.Reader, dst string, validate func(*os.File) error) error {
+		if dst == database {
+			// Simulate a replacement that changes the destination then fails.
+			assert.NoError(t, os.WriteFile(dst, []byte("partial"), 0600))
+			return fmt.Errorf("injected write failure")
+		}
+		return atomicReplaceFile(src, dst, validate)
+	})
+	assert.ErrorContains(t, err, "injected write failure")
+	for path, expected := range map[string]string{first: "first-original", database: "database-original"} {
+		content, err := os.ReadFile(path)
+		assert.NoError(t, err)
+		assert.Equal(t, expected, string(content))
+	}
+	_, err = os.Stat(created)
+	assert.True(t, os.IsNotExist(err))
+	recovery, err := filepath.Glob(filepath.Join(dir, ".restore-recovery-*"))
+	assert.NoError(t, err)
+	assert.Empty(t, recovery)
+}
+
+func TestApplyStagedRestoreRetainsRecoveryOnRollbackFailure(t *testing.T) {
+	dir := t.TempDir()
+	destination := filepath.Join(dir, "live", "original")
+	assert.NoError(t, os.Mkdir(filepath.Dir(destination), 0700))
+	staged := filepath.Join(dir, "replacement")
+	assert.NoError(t, os.WriteFile(destination, []byte("original data"), 0600))
+	assert.NoError(t, os.WriteFile(staged, []byte("replacement data"), 0600))
+	err := applyStagedRestore([]stagedRestoreFile{{staged: staged, destination: destination}}, dir,
+		func(src io.Reader, dst string, validate func(*os.File) error) error {
+			assert.NoError(t, os.Remove(dst))
+			assert.NoError(t, os.Remove(filepath.Dir(dst)))
+			assert.NoError(t, os.WriteFile(filepath.Dir(dst), []byte("obstruction"), 0600))
+			return fmt.Errorf("injected destination obstruction")
+		})
+	assert.ErrorContains(t, err, "rollback incomplete")
+	recovery, err := filepath.Glob(filepath.Join(dir, ".restore-recovery-*", "original-0"))
+	assert.NoError(t, err)
+	if assert.Len(t, recovery, 1) {
+		content, err := os.ReadFile(recovery[0])
+		assert.NoError(t, err)
+		assert.Equal(t, "original data", string(content))
+	}
+}
+
+func TestRestoreCrashRecovery(t *testing.T) {
+	if dir := os.Getenv("HB_TEST_RESTORE_CRASH_DIR"); dir != "" {
+		db := filepath.Join(dir, "ledger.db")
+		storage := filepath.Join(dir, "storage", "receipt")
+		entries := []stagedRestoreFile{
+			{staged: filepath.Join(dir, "new-receipt"), destination: storage},
+			{staged: filepath.Join(dir, "new-db"), destination: db},
+		}
+		err := applyStagedRestore(entries, filepath.Join(dir, "backups"),
+			func(src io.Reader, dst string, validate func(*os.File) error) error {
+				if err := atomicReplaceFile(src, dst, validate); err != nil {
+					return err
+				}
+				if dst == storage {
+					os.Exit(83)
+				}
+				return nil
+			})
+		t.Fatalf("expected interruption, got %v", err)
+	}
+	dir := t.TempDir()
+	storage := filepath.Join(dir, "storage")
+	backup := filepath.Join(dir, "backups")
+	assert.NoError(t, os.Mkdir(storage, 0700))
+	assert.NoError(t, os.Mkdir(backup, 0700))
+	for name, data := range map[string]string{"ledger.db": "old database", "storage/receipt": "old receipt", "new-receipt": "new receipt", "new-db": "new database"} {
+		assert.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(data), 0600))
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestRestoreCrashRecovery$")
+	child.Env = append(os.Environ(), "HB_TEST_RESTORE_CRASH_DIR="+dir)
+	output, err := child.CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 83 {
+		t.Fatalf("child did not terminate at injection point: %v %s", err, output)
+	}
+	assert.True(t, hasPendingRestore(backup))
+	content, err := os.ReadFile(filepath.Join(storage, "receipt"))
+	assert.NoError(t, err)
+	assert.Equal(t, "new receipt", string(content))
+	config := &settings.Config{WorkingPath: dir, LocalFileSystemPath: storage,
+		DatabaseConfig: &settings.DatabaseConfig{DatabaseType: settings.Sqlite3DbType, DatabasePath: filepath.Join(dir, "ledger.db")}}
+	assert.NoError(t, RecoverInterruptedRestore(config))
+	assert.NoError(t, RecoverInterruptedRestore(config))
+	assert.False(t, hasPendingRestore(backup))
+	for name, expected := range map[string]string{"ledger.db": "old database", "storage/receipt": "old receipt"} {
+		content, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+		assert.NoError(t, err)
+		assert.Equal(t, expected, string(content))
 	}
 }
